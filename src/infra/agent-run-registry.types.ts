@@ -27,6 +27,8 @@ export type AgentRunContext = {
   sessionKey?: string;
   /** Resolved agent owner, including for unscoped session keys. */
   agentId?: string;
+  /** Linked profile of the person whose message started this run; presentation only. */
+  requesterProfileId?: string;
   /** Owning run's sessionId; stamped onto lifecycle events. */
   sessionId?: string;
   /** Gateway lifecycle generation captured when the run was registered. */

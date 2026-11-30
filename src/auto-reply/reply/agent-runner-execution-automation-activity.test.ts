@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import type { RunEmbeddedAgentInternalParams } from "../../agents/embedded-agent-runner/run/internal-params.js";
 import { onAgentEvent, type AgentEventPayload } from "../../infra/agent-events.js";
 import { useBundledProviderPolicyArtifactsForTest } from "../../plugin-sdk/test-helpers/provider-policy-artifacts.test-support.js";
+import { prepareSessionParticipantInput } from "../../sessions/session-participant-input.js";
 import {
   createFollowupRun,
   createMinimalRunAgentTurnParams,
@@ -65,4 +66,28 @@ it("keeps a scheduled check off active-session projection without disabling its 
   expect(events.filter((event) => event.stream === "run_status")).toEqual(
     expect.arrayContaining([expect.objectContaining({ projectSessionLifecycle: false })]),
   );
+});
+
+it("records the linked profile of the person who started the run", async ({ onTestFinished }) => {
+  const actual = await vi.importActual<typeof import("../../infra/agent-run-registry.js")>(
+    "../../infra/agent-run-registry.js",
+  );
+  vi.mocked(registry.registerAgentRunContext).mockImplementation(actual.registerAgentRunContext);
+  onTestFinished(() => actual.resetAgentRunRegistryForTest());
+  const runId = "member-started-run";
+  const params = createMinimalRunAgentTurnParams({
+    followupRun: createFollowupRun(),
+    replyOperation: createMockReplyOperation().replyOperation,
+    opts: { runId },
+  });
+  prepareSessionParticipantInput(params.sessionCtx, { type: "profile", id: "member-a" });
+  let requester: string | undefined;
+  state.runEmbeddedAgentMock.mockImplementationOnce(async () => {
+    requester = registry.getAgentRunContext(runId)?.requesterProfileId;
+    return { payloads: [{ text: "Done." }], meta: {} };
+  });
+
+  await executeAgentTurn(params);
+
+  expect(requester).toBe("member-a");
 });

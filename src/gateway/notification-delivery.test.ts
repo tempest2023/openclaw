@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   clearAgentRunContext,
@@ -40,6 +40,22 @@ vi.mock("./session-sharing-preparation.js", async (importOriginal) => ({
 
 const client = { connect: { scopes: ["operator.read"] } } as unknown as GatewayClient;
 const namedRoles: OpenClawConfig = { gateway: { roles: { default: "viewer" } } } as OpenClawConfig;
+
+const reply = { role: "assistant", content: [{ type: "text", text: "Done." }] };
+
+/** Registers a run as the runner does, with the linked profile of the person who started it. */
+function startedBy(
+  runId: string,
+  requesterProfileId: string | undefined,
+  context: Partial<Parameters<typeof registerAgentRunContext>[1]> = {},
+) {
+  registerAgentRunContext(runId, {
+    sessionKey: "agent:research:thread.1",
+    ...(requesterProfileId ? { requesterProfileId } : {}),
+    ...context,
+  });
+  onTestFinished(() => clearAgentRunContext(runId));
+}
 
 function recordingDestination() {
   const intents: NotificationIntent[] = [];
@@ -134,9 +150,10 @@ describe("notification intents", () => {
   });
 
   it("titles by session label, then agent name, and stays generic at private", () => {
+    startedBy("run-1", "alice");
     const finished = resolveEventNotificationIntent(
       "chat",
-      { state: "final", runId: "run-1" },
+      { state: "final", runId: "run-1", message: reply },
       { agentId: "research", sessionKeys: ["agent:research:thread.1"] },
     )!;
     const approval = approvalNotificationIntent({
@@ -180,22 +197,28 @@ describe("notification intents", () => {
 
     delivery.handleEvent(
       "chat",
-      { state: "final", runId: "run-cron", sessionKey: "agent:main:cron:cleanup:run:r1" },
+      {
+        state: "final",
+        runId: "run-cron",
+        sessionKey: "agent:main:cron:cleanup:run:r1",
+        message: reply,
+      },
       { agentId: "main", sessionKeys: ["agent:main:cron:cleanup:run:r1"] },
     );
-    registerAgentRunContext("run-bound", {
+    startedBy("run-cron", "alice");
+    startedBy("run-bound", "alice", {
       sessionKey: "agent:main:main",
       cronRunsByJobId: new Map([["cleanup", { nextCheckEnabled: false }]]),
     });
     delivery.handleEvent(
       "chat",
-      { state: "final", runId: "run-bound", sessionKey: "agent:main:main" },
+      { state: "final", runId: "run-bound", sessionKey: "agent:main:main", message: reply },
       { agentId: "main", sessionKeys: ["agent:main:main"] },
     );
     expect(intents).toHaveLength(0);
 
     // A person's message taking over the run makes its reply an ordinary one.
-    registerAgentRunContext("run-taken-over", {
+    startedBy("run-taken-over", "alice", {
       sessionKey: "agent:main:main",
       cronRunsByJobId: new Map([["cleanup", { nextCheckEnabled: false }]]),
     });
@@ -205,12 +228,32 @@ describe("notification intents", () => {
     } as NonNullable<ReturnType<typeof getAgentRunContext>>["acceptedUserReply"];
     delivery.handleEvent(
       "chat",
-      { state: "final", runId: "run-taken-over", sessionKey: "agent:main:main" },
+      { state: "final", runId: "run-taken-over", sessionKey: "agent:main:main", message: reply },
       { agentId: "main", sessionKeys: ["agent:main:main"] },
     );
     expect(intents.map((intent) => intent.category)).toEqual(["agent-finished"]);
-    clearAgentRunContext("run-bound");
-    clearAgentRunContext("run-taken-over");
+  });
+
+  it("announces agent finished only to the person who started a run that replied", () => {
+    const { intents, destination } = recordingDestination();
+    const delivery = createNotificationDelivery([destination]);
+    const scope = { agentId: "research", sessionKeys: ["agent:research:thread.1"] };
+    startedBy("run-member", "member-a");
+    startedBy("run-addressed", "member-a");
+    startedBy("run-unlinked", undefined);
+
+    // A post addressed to people finalizes without an agent reply.
+    delivery.handleEvent("chat", { state: "final", runId: "run-addressed" }, scope);
+    // A run with no linked requester (unlinked channel sender, plugin or system turn).
+    delivery.handleEvent("chat", { state: "final", runId: "run-unlinked", message: reply }, scope);
+    // No registered run at all, such as an injected message.
+    delivery.handleEvent("chat", { state: "final", runId: "inject-1", message: reply }, scope);
+    expect(intents).toHaveLength(0);
+
+    delivery.handleEvent("chat", { state: "final", runId: "run-member", message: reply }, scope);
+    expect(intents).toHaveLength(1);
+    expect(intents[0]!.recipient?.profileId).toBe("member-a");
+    expect(intents[0]!.canReceive).toEqual(expect.any(Function));
   });
 });
 
@@ -244,7 +287,7 @@ describe("notification recipient recheck", () => {
   });
 
   it("withholds sessionless events under named-role enforcement", () => {
-    const intent = resolveEventNotificationIntent("chat", { state: "final", runId: "r" })!;
+    const intent = resolveEventNotificationIntent("question.requested", { id: "q1" })!;
 
     expect(canNotificationRecipientReceive(intent, { cfg: {}, sessions: new Map() }, client)).toBe(
       true,
@@ -258,8 +301,7 @@ describe("notification recipient recheck", () => {
   it("opens targeted intents only at their session", () => {
     const mention = mentionIntent({ sessionKey: "" });
     expect(resolveNotificationPath(mention!, {})).toBeUndefined();
-    const event = resolveEventNotificationIntent("chat", { state: "final", runId: "r" })!;
-    expect(resolveNotificationPath(event, {})).toBe("sessions");
+    expect(resolveNotificationPath({ ...mention!, recipient: undefined }, {})).toBe("sessions");
   });
 });
 
@@ -323,6 +365,11 @@ describe("detailed notification content", () => {
     message: { role: "assistant", content: [{ type: "text", text: "Fixed the login redirect." }] },
   };
 
+  beforeEach(() => {
+    startedBy("run-1", "alice");
+    startedBy("run-2", "alice");
+  });
+
   it("generates one summary per intent, shared by every destination", async () => {
     const summarize = vi.fn(async () => "Fixed the login redirect. Nothing needed.");
     const first = recordingDestination();
@@ -356,6 +403,7 @@ describe("detailed notification content", () => {
     createNotificationDelivery([destination], summarize).handleEvent("chat", {
       state: "final",
       runId: "run-1",
+      message: { role: "assistant", content: [] },
     });
     expect(intents[0]!.readSummary).toBeUndefined();
   });

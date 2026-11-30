@@ -146,15 +146,6 @@ function readChatMessageText(message: unknown): string | undefined {
     : text || undefined;
 }
 
-/**
- * True when an automation started this run, in its own session or an existing one, and no
- * person's message has since taken it over. Read while the run is still registered.
- */
-function isAutomationTurn(runId: string): boolean {
-  const run = getAgentRunContext(runId);
-  return Boolean(run?.cronRunsByJobId?.size) && !run?.acceptedUserReply;
-}
-
 function sessionEventVisibility(params: {
   event: string;
   payload?: unknown;
@@ -240,16 +231,26 @@ export function resolveEventNotificationIntent(
     event === "chat" &&
     value.state === "final" &&
     value.yielded !== true &&
+    // Only an agent reply counts: a post addressed to people finalizes with no message.
+    isRecord(value.message) &&
+    value.message.role === "assistant" &&
     !isTranscriptOnlyOpenClawAssistantMessage(value.message)
   ) {
     const sessionKey = normalizeOptionalString(value.sessionKey);
     const rawRunId = normalizeOptionalString(value.runId);
+    const run = rawRunId ? getAgentRunContext(rawRunId) : undefined;
     // Automation runs report through their own result and scheduled-task-failed alerts.
     if (
       isCronSessionKey(sessionKey) ||
       sessionKeys.some((key) => isCronSessionKey(key)) ||
-      (rawRunId !== undefined && isAutomationTurn(rawRunId))
+      (Boolean(run?.cronRunsByJobId?.size) && !run?.acceptedUserReply)
     ) {
+      return null;
+    }
+    // Only the person whose message started the run hears that it finished; a run without a
+    // linked requester (an unlinked channel sender, a plugin or system turn) tells nobody.
+    const requesterProfileId = run?.requesterProfileId;
+    if (!requesterProfileId) {
       return null;
     }
     const runId = normalizeWebPushDisplayLabel(value.runId) ?? "finished";
@@ -265,6 +266,7 @@ export function resolveEventNotificationIntent(
       requiredScopes: [READ_SCOPE],
       urgency: "normal",
       ...routing,
+      recipient: { profileId: requesterProfileId, prepare: async () => {}, isCurrent: () => true },
       ...(sessionKey && reply
         ? {
             summarySource: {

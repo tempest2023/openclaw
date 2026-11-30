@@ -26,7 +26,6 @@ import {
 } from "../../routing/session-key.js";
 import { annotateInterSessionPromptText } from "../../sessions/input-provenance.js";
 import { updateSessionControllerSourcePolicy } from "../../sessions/session-controller.mailbox.js";
-import { readSessionInputProfileId } from "../../sessions/session-participant-input.js";
 import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
 import { hasControlCommand } from "../command-detection.js";
 import {
@@ -37,7 +36,7 @@ import {
 } from "../command-turn-context.js";
 import { resolveEnvelopeFormatOptions } from "../envelope.js";
 import { buildInboundMediaNoteProjection } from "../media-note.js";
-import { getRequesterProfile } from "../requester-profile.js";
+import { getRequesterProfile, readTurnRequesterProfileId } from "../requester-profile.js";
 import type { TemplateContext } from "../templating.js";
 import { normalizeThinkLevel } from "../thinking.js";
 import { applySessionHints } from "./body.js";
@@ -421,7 +420,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
         config: cfg,
         agentId,
         sessionKey,
-        requesterProfileId: getRequesterProfile(ctx)?.id ?? readSessionInputProfileId(ctx),
+        requesterProfileId: readTurnRequesterProfileId(ctx),
       })
     : undefined;
   const envelopeOptions = resolveEnvelopeFormatOptions(cfg);

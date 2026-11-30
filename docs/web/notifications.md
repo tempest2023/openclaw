@@ -57,6 +57,8 @@ By default, approval request and resolution notifications and [OpenClaw ID accou
 
 Selecting an attention notification opens its question, conversation, or automation run on the Gateway that produced it. **Agent finished** waits for completion. A parent waiting for child agents does not count as finished. The device currently showing that conversation does not receive its **Agent finished** push; other subscribed devices still do. Hiding the conversation or opening another one restores normal notification delivery for that device. Automation failures use **Scheduled task failures**, without also generating a **Background task failures** alert for the same run.
 
+**Agent finished** goes only to the person whose message started the run, and only when an agent actually replied. That person must also still be able to see the session. Other people who can see the session don't get it; mentions, questions, and approvals reach them when they're involved. A message addressed only to people doesn't start the agent, so it sends a mention but no **Agent finished**. A run started by a channel sender who hasn't linked a profile, or by a plugin or system turn, sends **Agent finished** to nobody.
+
 Automation runs never send **Agent finished**, in browsers or chat apps. That covers runs in an automation's own session and runs an automation starts in an existing conversation. When you send a message into that run, its reply counts as an ordinary reply and notifies normally. A failed automation still alerts through **Scheduled task failures**.
 
 The detail levels are:

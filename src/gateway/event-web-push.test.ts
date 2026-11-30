@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import { setRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
 import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
 import { retainPreparedSessionSharingFacts } from "../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import { retainSessionEntryWorkerPublication } from "../config/sessions/session-accessor.sqlite-entry-worker-publication.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { clearAgentRunContext, registerAgentRunContext } from "../infra/agent-run-registry.js";
 import { requireNodeSqlite } from "../infra/node-sqlite.js";
 import type { BoundWebPushSubscription } from "../infra/push-web.js";
 import { readImageMetadataFromHeader } from "../media/image-header-metadata.js";
@@ -117,7 +118,7 @@ let authorityCompleted = createDeferred();
 
 function makeSubscription(
   id: string,
-  profileId: string | null = null,
+  profileId: string | null = REQUESTER,
   preferences: Partial<BoundWebPushSubscription["devicePreferences"]> = {},
 ): BoundWebPushSubscription {
   return {
@@ -142,6 +143,9 @@ function makeSubscription(
     },
   };
 }
+
+const REQUESTER = "requester";
+const REPLY = { role: "assistant", content: [{ type: "text", text: "Done." }] };
 
 function humanMention(overrides: Partial<HumanMentionNotification> = {}): HumanMentionNotification {
   return {
@@ -185,8 +189,17 @@ function setCompletionSession() {
   });
 }
 
-function finishAgent(delivery = createDelivery(), data: object = {}, opts?: GatewayBroadcastOpts) {
-  delivery.handleEvent("chat", { state: "final", runId: "run-1", ...data }, opts);
+/** Finishes a run that the requester started and that produced an agent reply. */
+function finishAgent(
+  delivery = createDelivery(),
+  data: { runId?: string } & Record<string, unknown> = {},
+  opts?: GatewayBroadcastOpts,
+  requesterProfileId = REQUESTER,
+) {
+  const runId = data.runId ?? "run-1";
+  registerAgentRunContext(runId, { requesterProfileId });
+  onTestFinished(() => clearAgentRunContext(runId));
+  delivery.handleEvent("chat", { state: "final", runId, message: REPLY, ...data }, opts);
 }
 
 const gatewayConfig = (): OpenClawConfig => ({
@@ -259,6 +272,10 @@ async function expectPayload(payload: object) {
 
 describe("event Web Push classification", () => {
   beforeEach(() => {
+    for (const runId of ["routed-run", "viewed-run"]) {
+      registerAgentRunContext(runId, { requesterProfileId: REQUESTER });
+      onTestFinished(() => clearAgentRunContext(runId));
+    }
     vi.clearAllMocks();
     mocks.readCapabilityEntry.mockReset();
     setSubscriptions(makeSubscription("browser-device"));
@@ -288,7 +305,7 @@ describe("event Web Push classification", () => {
 
   it("includes the selected avatar only for identified agent notifications", async () => {
     const identified = makeSubscription("identified");
-    const privateTarget = makeSubscription("private", null, { detailLevel: "private" });
+    const privateTarget = makeSubscription("private", REQUESTER, { detailLevel: "private" });
     setRecipients(identified, privateTarget);
     const pixels = Buffer.alloc(64 * 64 * 4, Buffer.from([255, 150, 0, 255]));
     const avatar = `data:image/png;base64,${encodePngRgba(pixels, 64, 64).toString("base64")}`;
@@ -331,7 +348,7 @@ describe("event Web Push classification", () => {
       });
       finishAgent(
         undefined,
-        { label: "Untrusted label", message: { content: "Synthetic message" } },
+        { label: "Untrusted label", message: { role: "assistant", content: "Synthetic message" } },
         { agentId: "research", sessionKeys: ["agent:research:thread.1"] },
       );
       await expectPayload(
@@ -351,10 +368,7 @@ describe("event Web Push classification", () => {
     },
   );
 
-  it.each([
-    { sessionKeys: [] },
-    { sessionKeys: ["agent:research:thread.1", "agent:research:thread.2"] },
-  ])(
+  it.each([{ sessionKeys: ["agent:research:thread.1", "agent:research:thread.2"] }])(
     "does not choose a label without exactly one authoritative session: %j",
     async ({ sessionKeys }) => {
       setCompletionSession();
@@ -404,10 +418,11 @@ describe("event Web Push classification", () => {
         }),
         release: () => {},
       });
-      const identified = makeSubscription("browser-device");
-      const detailed = makeSubscription("phone-device");
+      const requester = ensureProfileForEmail("completion-requester@example.test");
+      const identified = makeSubscription("browser-device", requester.id);
+      const detailed = makeSubscription("phone-device", requester.id);
       detailed.devicePreferences.detailLevel = "detailed";
-      const privateTarget = makeSubscription("tablet-device");
+      const privateTarget = makeSubscription("tablet-device", requester.id);
       privateTarget.devicePreferences.detailLevel = "private";
       setSubscriptions(identified, detailed, privateTarget);
       setPaired(
@@ -417,7 +432,7 @@ describe("event Web Push classification", () => {
       );
       const delivery = createDelivery(undefined, () => projection);
       const scope = { agentId: query.agentId, sessionKeys: [query.key] };
-      finishAgent(delivery, {}, scope);
+      finishAgent(delivery, {}, scope, requester.id);
       await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(2));
       expectSend({
         payload: expect.objectContaining({
@@ -430,7 +445,7 @@ describe("event Web Push classification", () => {
       });
       seedRow(query, { ...entry, updatedAt: 2, label: "Renamed session" });
       expect(projection.readCapabilityEntry(residentQuery)?.entry?.label).toBe("Renamed session");
-      finishAgent(delivery, { runId: "run-2" }, scope);
+      finishAgent(delivery, { runId: "run-2" }, scope, requester.id);
       await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(4));
       expectSend({
         payload: expect.objectContaining({
@@ -446,7 +461,7 @@ describe("event Web Push classification", () => {
       expect(projection.readCapabilityEntry(residentQuery)?.entry?.sessionId).toBe(
         "replacement-session",
       );
-      finishAgent(delivery, { runId: "run-3" }, scope);
+      finishAgent(delivery, { runId: "run-3" }, scope, requester.id);
       await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(6));
       expect(mocks.send.mock.calls[4]?.[0].payload.title).toBe("main");
     });
@@ -514,8 +529,8 @@ describe("event Web Push classification", () => {
     delivery.handleEvent("chat", { state: "final", runId: "run-1", yielded: true });
     await Promise.resolve();
     expect(mocks.send).not.toHaveBeenCalled();
-    finishAgent(delivery, { sessionKey: "agent:research:thread.1" });
-    await expectPayload({ tag: "openclaw-agent-finished-run-1", url: "sessions" });
+    finishAgent(delivery, { sessionKey: "agent:research:thread.1" }, researchContext);
+    await expectPayload({ tag: "openclaw-agent-finished-run-1", url: "chat/research/thread%2E1" });
   });
 
   it.each([false, true])("joins session publication (unknown: %s)", async (unknown) => {
@@ -578,7 +593,12 @@ describe("event Web Push classification", () => {
     ["question.requested", { id: "question:1" }, "ask/question%3A1"],
     [
       "chat",
-      { state: "final", runId: "run-1", sessionKey: "agent:research:thread.1" },
+      {
+        state: "final",
+        runId: "routed-run",
+        sessionKey: "agent:research:thread.1",
+        message: REPLY,
+      },
       "chat/research/thread%2E1",
     ],
     [
@@ -640,7 +660,7 @@ describe("event Web Push classification", () => {
 
       createEventWebPushDelivery(() => ({}), viewers.declarations).handleEvent(
         event,
-        { state: "final", runId: "viewed-run", id: "question-1" },
+        { state: "final", runId: "viewed-run", id: "question-1", message: REPLY },
         researchContext,
       );
 
@@ -679,32 +699,11 @@ describe("event Web Push classification", () => {
     expectSend({ subscriptions: [admin, reviewer] });
   });
 
-  it("escapes display labels but preserves the raw agent filter", async () => {
-    const agentId = "agent\n\u202E";
-    const subscription = makeSubscription("browser-device", null, { agentIds: [agentId] });
-    setSubscriptions(subscription);
-    finishAgent(undefined, { agentId });
-    await expectPayload({ title: "agent\\u{A}\\u{202E}", body: "Finished its response." });
-  });
-
-  it("sends only failed cron terminal events", async () => {
-    const delivery = createDelivery();
-    delivery.handleEvent("cron", { action: "finished", jobId: "cron-1", status: "ok" });
-    expect(mocks.send).not.toHaveBeenCalled();
-    delivery.handleEvent("cron", {
-      action: "finished",
-      jobId: "cron-1",
-      status: "error",
-      job: { name: "Nightly\u2028run" },
-    });
-    await expectPayload({ title: "Nightly\\u{2028}run", body: "Failed and needs attention." });
-  });
-
   it("rereads subscriptions after transport preparation before sending", async () => {
     const preparation = prepareSender();
     setRecipients(makeSubscription("stale-device"));
     const getRuntimeConfig = vi.fn(() => ({}));
-    finishAgent(createDelivery(getRuntimeConfig));
+    finishAgent(createDelivery(getRuntimeConfig), {}, researchContext);
     await vi.waitFor(() => expect(mocks.sender).toHaveBeenCalledOnce());
     expect(getRuntimeConfig).not.toHaveBeenCalled();
     expect(mocks.subscriptions).not.toHaveBeenCalled();
@@ -718,7 +717,7 @@ describe("event Web Push classification", () => {
   it("skips transport preparation when no subscriptions exist", async () => {
     setSubscriptions();
     mocks.hasSubscriptions.mockResolvedValue(false);
-    finishAgent();
+    finishAgent(undefined, {}, researchContext);
     await vi.waitFor(() => expect(mocks.hasSubscriptions).toHaveBeenCalledOnce());
     expect(mocks.sender).not.toHaveBeenCalled();
     expect(mocks.send).not.toHaveBeenCalled();
@@ -738,7 +737,7 @@ describe("event Web Push classification", () => {
       order.push("send");
       return [];
     });
-    finishAgent();
+    createDelivery().handleEvent("cron", { action: "finished", status: "error", jobId: "j" });
     await vi.waitFor(() => expect(mocks.subscriptions).toHaveBeenCalledOnce());
     expect(mocks.pairing).not.toHaveBeenCalled();
     expect(mocks.send).not.toHaveBeenCalled();

@@ -2,6 +2,7 @@ import type {
   AdmittedRunOperatorAuthority,
   OperationalRunInstanceRef,
 } from "../agents/admitted-run-context.js";
+import { readSessionInputProfileId } from "../sessions/session-participant-input.js";
 import type { MsgContext } from "./templating.js";
 
 const REQUESTER_PROFILE = Symbol("openclaw.requesterProfile");
@@ -101,6 +102,11 @@ export function bindRequesterProfile(context: MsgContext, profile: PreparedReque
 export function getRequesterProfile(context: MsgContext): PreparedRequesterProfile | undefined {
   const identity = RequesterProfile.read(Reflect.get(context, REQUESTER_PROFILE), context);
   return identity && "id" in identity ? identity : undefined;
+}
+
+/** The linked profile of the person whose message this turn answers, if any. */
+export function readTurnRequesterProfileId(context: MsgContext): string | undefined {
+  return getRequesterProfile(context)?.id ?? readSessionInputProfileId(context);
 }
 
 /** Transfer ingress identity to its runtime carriers, never serialized requester facts. */
